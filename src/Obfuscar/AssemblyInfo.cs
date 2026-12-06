@@ -851,8 +851,7 @@ namespace Obfuscar
 
             try
             {
-                bool readSymbols = project.Settings.RegenerateDebugInfo &&
-                                   System.IO.File.Exists(System.IO.Path.ChangeExtension(filename, "pdb"));
+                bool readSymbols = project.Settings.RegenerateDebugInfo;
                 var parameters = new MutableReaderParameters
                 {
                     ReadSymbols = readSymbols,
@@ -1323,10 +1322,11 @@ namespace Obfuscar
                 return true;
             }
 
+            var fieldAccess = field.FieldAttributes & System.Reflection.FieldAttributes.FieldAccessMask;
             var fieldIsPublicApi =
-                (field.FieldAttributes & System.Reflection.FieldAttributes.Public) != 0 ||
-                (field.FieldAttributes & System.Reflection.FieldAttributes.Family) != 0 ||
-                (field.FieldAttributes & System.Reflection.FieldAttributes.FamORAssem) != 0;
+                fieldAccess == System.Reflection.FieldAttributes.Public ||
+                fieldAccess == System.Reflection.FieldAttributes.Family ||
+                fieldAccess == System.Reflection.FieldAttributes.FamORAssem;
             if (fieldIsPublicApi && field.DeclaringType.IsTypePublic())
             {
                 message = "KeepPublicApi option in configuration";
