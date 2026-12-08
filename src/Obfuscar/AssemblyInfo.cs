@@ -25,6 +25,7 @@
 #endregion
 
 using System;
+using System.Reflection.PortableExecutable;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text.RegularExpressions;
@@ -375,8 +376,37 @@ namespace Obfuscar
                     unrenamedTypeReferences.Add(typeRef);
             }
 
+            CollectForwardedTypes();
+
             initialized = true;
         }
+
+        /// <summary>
+        /// Remembers the original name of every type this assembly forwards, so that renaming
+        /// the target can update the forwarder.
+        /// </summary>
+        private void CollectForwardedTypes()
+        {
+            ForwardedTypes = new List<ForwardedType>();
+            foreach (var exported in definition.MainModule.ExportedTypes)
+            {
+                var name = exported.Name;
+                var root = exported;
+                while (root.Scope is MutableExportedType parent)
+                {
+                    name = parent.Name + "/" + name;
+                    root = parent;
+                }
+
+                if (root.Scope is MutableAssemblyNameReference target)
+                {
+                    var fullName = string.IsNullOrEmpty(root.Namespace) ? name : root.Namespace + "." + name;
+                    ForwardedTypes.Add(new ForwardedType(exported, target.Name, fullName));
+                }
+            }
+        }
+
+        public List<ForwardedType> ForwardedTypes { get; private set; } = new List<ForwardedType>();
 
         private static MutableTypeReference GetDeclaringType(object member)
         {
@@ -392,7 +422,10 @@ namespace Obfuscar
             if (definition?.CustomAttributes != null)
                 CollectCustomAttributeTypeReferences(definition.CustomAttributes, typerefs);
 
-            foreach (var typeDef in GetAllTypes())
+            if (definition?.MainModule != null)
+                CollectCustomAttributeTypeReferences(definition.MainModule.CustomAttributes, typerefs);
+
+            foreach (var typeDef in GetTypesWithReferences())
             {
                 if (typeDef is MutableTypeDefinition type)
                     CollectTypeReferencesFromTypeDefinition(type, typerefs);
@@ -431,9 +464,13 @@ namespace Obfuscar
                 CollectTypeReferencesFromType(type.DeclaringType, typerefs);
 
             foreach (var iface in type.Interfaces)
+            {
                 CollectTypeReferencesFromType(iface.InterfaceType, typerefs);
+                CollectCustomAttributeTypeReferences(iface.CustomAttributes, typerefs);
+            }
 
             CollectCustomAttributeTypeReferences(type.CustomAttributes, typerefs);
+            CollectGenericParameterTypeReferences(type.GenericParameters, typerefs);
 
             foreach (var field in type.Fields)
             {
@@ -451,6 +488,8 @@ namespace Obfuscar
                 }
 
                 CollectCustomAttributeTypeReferences(method.CustomAttributes, typerefs);
+                CollectCustomAttributeTypeReferences(method.ReturnParameter?.CustomAttributes, typerefs);
+                CollectGenericParameterTypeReferences(method.GenericParameters, typerefs);
 
                 if (method.Body != null)
                 {
@@ -482,9 +521,33 @@ namespace Obfuscar
             }
         }
 
+        private void CollectGenericParameterTypeReferences(IEnumerable<MutableGenericParameter> parameters, HashSet<MutableTypeReference> typerefs)
+        {
+            foreach (var parameter in parameters)
+            {
+                CollectCustomAttributeTypeReferences(parameter.CustomAttributes, typerefs);
+                foreach (var constraint in parameter.Constraints)
+                {
+                    CollectTypeReferencesFromType(constraint.ConstraintType, typerefs);
+                    CollectCustomAttributeTypeReferences(constraint.CustomAttributes, typerefs);
+                }
+            }
+        }
+
+        private void CollectCallSiteTypeReferences(MutableCallSite callSite, HashSet<MutableTypeReference> typerefs)
+        {
+            CollectTypeReferencesFromType(callSite.ReturnType, typerefs);
+            foreach (var parameterType in callSite.ParameterTypes)
+                CollectTypeReferencesFromType(parameterType, typerefs);
+        }
+
         private void CollectInstructionTypeReferences(MutableInstruction instruction, HashSet<MutableTypeReference> typerefs)
         {
-            if (instruction?.Operand is MutableTypeReference typeRef)
+            if (instruction?.Operand is MutableCallSite callSite)
+            {
+                CollectCallSiteTypeReferences(callSite, typerefs);
+            }
+            else if (instruction?.Operand is MutableTypeReference typeRef)
             {
                 CollectTypeReferencesFromType(typeRef, typerefs);
             }
@@ -532,10 +595,14 @@ namespace Obfuscar
             if (arg == null)
                 return;
 
-            if (arg.Type?.FullName == "System.Type" && arg.Value is MutableTypeReference typeRef)
+            // The declared type is written out for enum values, so it has to follow renames too.
+            CollectTypeReferencesFromType(arg.Type, typerefs);
+
+            if (arg.Value is MutableTypeReference typeRef)
             {
                 CollectTypeReferencesFromType(typeRef, typerefs);
             }
+
 
             if (arg.Value is IEnumerable<MutableCustomAttributeArgument> arrayArgs)
             {
@@ -554,6 +621,19 @@ namespace Obfuscar
 
             if (type is MutableGenericParameter)
                 return;
+
+            if (type is MutableModifiedType modifiedType)
+            {
+                CollectTypeReferencesFromType(modifiedType.Modifier, typerefs);
+                CollectTypeReferencesFromType(modifiedType.ElementType, typerefs);
+                return;
+            }
+
+            if (type is MutableFunctionPointerType functionPointer)
+            {
+                CollectCallSiteTypeReferences(functionPointer.Signature, typerefs);
+                return;
+            }
 
             if (type.DeclaringType != null)
                 CollectTypeReferencesFromType(type.DeclaringType, typerefs);
@@ -586,6 +666,22 @@ namespace Obfuscar
 
             if (!typerefs.Contains(type))
                 typerefs.Add(type);
+        }
+
+        public sealed class ForwardedType
+        {
+            public ForwardedType(MutableExportedType entry, string targetAssembly, string originalFullName)
+            {
+                Entry = entry;
+                TargetAssembly = targetAssembly;
+                OriginalFullName = originalFullName;
+            }
+
+            public MutableExportedType Entry { get; }
+
+            public string TargetAssembly { get; }
+
+            public string OriginalFullName { get; }
         }
 
         private class Graph
@@ -806,10 +902,20 @@ namespace Obfuscar
                 tester.InitializeDecoratorMatches(this);
         }
 
+        // <Module> is never renamed, so GetAllTypes can leave it out, but its code (a module initializer) refers
+        // to members which are renamed.
+        private IEnumerable<LeXtudio.Metadata.Abstractions.ITypeDefinition> GetTypesWithReferences()
+        {
+            var types = GetAllTypes().ToList();
+            if (types.Count > 0)
+                types.AddRange(definition.MainModule.Types.Where(type => type.FullName == "<Module>" && !types.Contains(type)));
+            return types;
+        }
+
         private IEnumerable<object> getMemberReferences()
         {
             var memberReferences = new HashSet<object>();
-            foreach (var typeDef in GetAllTypes())
+            foreach (var typeDef in GetTypesWithReferences())
             {
                 if (typeDef is not MutableTypeDefinition type)
                     continue;
@@ -851,6 +957,13 @@ namespace Obfuscar
 
             try
             {
+                if (IsMixedMode(filename))
+                {
+                    throw new ObfuscarException(
+                        "Mixed-mode assemblies (managed and native code, such as C++/CLI output) are not supported, " +
+                        "because the native code would be lost. Remove this module from the project:  " + filename);
+                }
+
                 bool readSymbols = project.Settings.RegenerateDebugInfo;
                 var parameters = new MutableReaderParameters
                 {
@@ -884,6 +997,17 @@ namespace Obfuscar
             {
                 throw new ObfuscarException("Unable to find assembly:  " + filename, e);
             }
+        }
+
+        // ReadyToRun and NGen images are not IL-only either, but their native code is a compiled copy
+        // of the IL, described by a managed native header, and can be dropped.
+        private static bool IsMixedMode(string filename)
+        {
+            using var pe = new PEReader(System.IO.File.OpenRead(filename));
+            var header = pe.PEHeaders.CorHeader;
+            return header != null &&
+                   (header.Flags & CorFlags.ILOnly) == 0 &&
+                   header.ManagedNativeHeaderDirectory.Size == 0;
         }
 
         private static bool IsFrameworkAssembly(string name)
@@ -997,6 +1121,7 @@ namespace Obfuscar
         }
 
         private const string CompilerGeneratedAttribute = "System.Runtime.CompilerServices.CompilerGeneratedAttribute";
+        private const string EmbeddedAttribute = "Microsoft.CodeAnalysis.EmbeddedAttribute";
 
         private static bool HasCompilerGeneratedAttribute(IEnumerable<MutableCustomAttribute> attributes)
         {
@@ -1051,6 +1176,15 @@ namespace Obfuscar
         {
             var descriptor = type.Descriptor;
             var typeDef = descriptor?.TypeDefinition;
+
+            // The compiler adds these types (IsByRefLikeAttribute, NullableAttribute and the like) to assemblies whose
+            // target framework lacks them. The runtime and compilers recognize them by name, so no rule may rename them.
+            if (descriptor?.CustomAttributeTypeFullNames?.Contains(EmbeddedAttribute) == true)
+            {
+                message = "compiler embedded type";
+                return true;
+            }
+
             bool? attribute = typeDef?.MarkedToRename();
             if (attribute != null)
             {
